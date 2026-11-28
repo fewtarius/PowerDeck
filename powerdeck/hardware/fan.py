@@ -1,11 +1,13 @@
 """Fan profile control.
 
-Three known backends:
+Known backends:
   - SteamFork custom-fan driver (steamfork_fan) — hwmon pwm1_enable
   - ASUS custom-fan curve (asus_custom_fan_curve) — hwmon pwm1_enable
   - JELOS / AYANEO oxp-platform fan (oxp_ec) — hwmon pwm1_enable,
     managed by the jelos-fancontrol daemon which reads
     cooling.profile via jelos-get-setting / jelos-set-setting.
+  - EmdAcpi / Emdoor laptops (emdoor_fan) — hwmon fan_mode, a custom
+    attribute with only two states. No pwm files exist.
 
 The "profile" string maps to a thermal-policy toggle / curve:
   auto       - kernel auto, no manual override
@@ -22,7 +24,7 @@ import subprocess
 from typing import List, Optional
 
 from .._env import clean_env
-from ._sysfs import file_exists, read_sysfs, write_sysfs
+from ._sysfs import file_exists, read_sysfs, read_sysfs_int, write_sysfs
 
 
 def _log(message: str) -> None:
@@ -41,12 +43,30 @@ PROFILE_TO_INDEX = {"quiet": 1, "moderate": 2, "aggressive": 3, "auto": 0}
 # fan-profile control.
 FAN_HWMONS = ("steamfork_fan", "asus_custom_fan_curve", "oxp_ec")
 
+# EmdAcpi (Nimo Axis and the rest of the Emdoor EmdAcpi family) registers
+# hwmon `emdoor_fan` with a custom `fan_mode` attribute instead of
+# pwm1_enable. The EC implements exactly two states:
+#   1 = AUTO (firmware curve)   2 = MAX (fans at full speed)
+# There is no way to bias the curve, so quiet and moderate both mean "run
+# the firmware curve" and only aggressive reaches distinct hardware.
+EMDOOR_HWMON = "emdoor_fan"
+EMDOOR_MODE_AUTO = 1
+EMDOOR_MODE_MAX = 2
+
+
+def _emdoor_base() -> Optional[str]:
+    for p in sorted(glob.glob("/sys/class/hwmon/hwmon*/name")):
+        if read_sysfs(p) == EMDOOR_HWMON:
+            return os.path.dirname(p)
+    return None
+
 
 def available_profiles() -> List[str]:
-    for name in FAN_HWMONS:
-        for p in glob.glob("/sys/class/hwmon/hwmon*/name"):
-            if read_sysfs(p) == name:
-                return PROFILES
+    """Return the profiles the detected backend can actually act on."""
+    if any(read_sysfs(p) in FAN_HWMONS for p in glob.glob("/sys/class/hwmon/hwmon*/name")):
+        return PROFILES
+    if _emdoor_base():
+        return ["auto", "aggressive"]
     return PROFILES
 
 
@@ -211,6 +231,15 @@ def set_profile(profile: str) -> bool:
             return write_sysfs(enable_path, "1")
         return write_sysfs(enable_path, "0")
 
+    # emdoor_fan (Nimo Axis / Emdoor EmdAcpi): the EC only implements
+    # AUTO and MAX. quiet and moderate have no distinct hardware state, so
+    # they select the firmware curve rather than failing outright — a
+    # profile saved on another device still applies its intent here.
+    emdoor = _emdoor_base()
+    if emdoor:
+        mode = EMDOOR_MODE_MAX if profile == "aggressive" else EMDOOR_MODE_AUTO
+        return write_sysfs(os.path.join(emdoor, "fan_mode"), str(mode))
+
     return False
 
 
@@ -239,11 +268,19 @@ def get_profile() -> str:
             return "auto"
         return "moderate"
 
+    emdoor = _emdoor_base()
+    if emdoor:
+        if read_sysfs_int(os.path.join(emdoor, "fan_mode"), EMDOOR_MODE_AUTO) == EMDOOR_MODE_MAX:
+            return "aggressive"
+        return "auto"
+
     return "auto"
 
 
 def is_available() -> bool:
-    return any(
+    if any(
         read_sysfs(p) in FAN_HWMONS
         for p in glob.glob("/sys/class/hwmon/hwmon*/name")
-    )
+    ):
+        return True
+    return bool(_emdoor_base())

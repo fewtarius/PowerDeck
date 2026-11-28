@@ -15,10 +15,20 @@ export function CoolingSection() {
   const { state, applySettings } = useSettings();
   if (!state) return null;
 
+  // The backend reports only the profiles the detected fan backend can act
+  // on. EmdAcpi ECs implement AUTO and MAX, so quiet/moderate are omitted
+  // there rather than shown as no-ops.
+  const profiles: string[] =
+    state.capabilities.fan_profiles?.length ? state.capabilities.fan_profiles : [...COOLING_PROFILES];
+
   const profile = state.current_profile.fanProfile || "auto";
-  const idx = Math.max(0, COOLING_PROFILES.indexOf(profile as any));
-  const name = COOLING_DISPLAY[profile] ?? profile;
-  const desc = COOLING_DESCRIPTIONS[profile] ?? "";
+  // A profile saved on another device can name a mode this EC has no
+  // equivalent for. It maps to the firmware curve, so show it as auto
+  // instead of pointing the slider at a notch that isn't there.
+  const active = profiles.includes(profile) ? profile : profiles[0];
+  const idx = profiles.indexOf(active);
+  const name = COOLING_DISPLAY[active] ?? active;
+  const desc = COOLING_DESCRIPTIONS[active] ?? "";
 
   return (
     <PanelSection title="Cooling Profile">
@@ -27,12 +37,12 @@ export function CoolingSection() {
           label="Cooling"
           value={idx}
           min={0}
-          max={COOLING_PROFILES.length - 1}
+          max={profiles.length - 1}
           step={1}
-          notches={COOLING_PROFILES.length}
-          valueIcons={COOLING_PROFILES.map(coolingIcon)}
+          notches={profiles.length}
+          valueIcons={profiles.map(coolingIcon)}
           displayValue={name}
-          onChange={(v) => applySettings({ fanProfile: COOLING_PROFILES[v] })}
+          onChange={(v) => applySettings({ fanProfile: profiles[v] })}
           description={desc}
         />
       </PanelSectionRow>
