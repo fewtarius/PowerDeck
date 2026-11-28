@@ -44,8 +44,8 @@ PowerDeck running on the AYANEO Flip:
 
 ### CPU and Thermal Control
 - Thermal Design Power (TDP) adjustment within safe hardware limits
-- ACPI `platform_profile` auto-detected when available (Nimo Axis, ROG Ally with amd_pmf, upcoming JELOS); PowerDeck shows a profile picker instead of a watts slider and lets the kernel/EC own TDP
-- Native TDP via `ryzenadj` only exposed when ACPI platform profiles are absent, Secure Boot is off, and `/dev/mem` is usable
+- ACPI `platform_profile` auto-detected when available (Nimo Axis, ROG Ally with amd_pmf, upcoming JELOS); PowerDeck shows a profile picker for the firmware's own power modes alongside the watts slider
+- Native TDP via `ryzenadj` preferred when Secure Boot is off and `/dev/mem` is usable, since it sets an exact watt value where a platform profile offers only three firmware modes
 - Watts-to-profile band mapping (`power-saver` / `balanced` / `performance`) so existing watt-level profiles still apply cleanly on ACPI devices
 - CPU boost enable/disable for performance versus battery optimization
 - CPU core count management for power efficiency
@@ -180,7 +180,7 @@ This project is licensed under the GNU General Public License v3.0. See the LICE
 
 ### Security Requirements
 - Secure Boot must be disabled in BIOS/UEFI for native (ryzenadj) TDP control. When Secure Boot is enabled and ACPI `platform_profile` is unavailable, PowerDeck falls back to `amd-pstate-epp` governor/EPP only (no watt-level control).
-- Devices exposing ACPI `platform_profile` (Nimo Axis, ROG Ally with amd_pmf, upcoming JELOS) get full TDP control regardless of Secure Boot because the kernel/EC handle it.
+- Devices exposing ACPI `platform_profile` (Nimo Axis, ROG Ally with amd_pmf, upcoming JELOS) can still switch between the firmware's power modes with Secure Boot on. This is mode-level, not watt-level: on those machines the watts slider needs ryzenadj, so it requires Secure Boot off. Changing the platform profile also rewrites the SMU power limits, so PowerDeck re-applies your watt value afterwards.
 - Root access required (plugin operates with elevated privileges; runs as root via Decky Loader)
 - `/dev/mem` MMIO access for `ryzenadj` (configured automatically on JELOS)
 
