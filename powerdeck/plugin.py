@@ -13,6 +13,7 @@ import re
 import signal
 import subprocess
 import threading
+import time
 import traceback
 from typing import Any, Dict, Optional
 
@@ -68,6 +69,12 @@ class Plugin:
         # thread and the asyncio callable handlers (get_state, apply_settings).
         # RLock allows re-entrant acquisition (e.g. apply_settings -> switch_active_profile).
         self._profile_lock = threading.RLock()
+
+        # Firmware limit drift detection. See _verify_tdp_limit().
+        self._tdp_ticks_since_check = 0
+        self._tdp_last_assert: Optional[int] = None
+        self._tdp_disagree_count = 0
+        self._tdp_give_up_logged = False
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -176,6 +183,18 @@ class Plugin:
     # ── backend game monitor ────────────────────────────────────────────
 
     GAME_POLL_INTERVAL_S = 5
+    # ryzenadj -i runs in ~60ms, but it is still a subprocess spawn. Reading
+    # the SMU every tick would be wasteful; every N ticks bounds the cost
+    # while staying responsive to firmware limit changes.
+    TDP_VERIFY_TICKS = 6
+    # A suspend shows up as wall-clock time advancing far more than
+    # monotonic time, since CLOCK_MONOTONIC stops while the machine sleeps.
+    SLEEP_JUMP_S = 15
+    # SMU values are quantised; compare with slack to avoid chasing noise.
+    TDP_TOLERANCE_W = 1
+    # Stop re-asserting if the firmware keeps winning, so the watchdog cannot
+    # settle into a write loop and flood the log.
+    TDP_MAX_FAILED_ASSERTS = 5
 
     def _detect_running_game_appid(self) -> str:
         """Scan the process table for a launched Steam game.
@@ -213,10 +232,17 @@ class Plugin:
         event loop is idle (no RPC calls to keep it awake).
         """
         decky_plugin.logger.info("Backend game monitor thread running")
+        last_wall = time.time()
+        last_mono = time.monotonic()
         while not self._game_monitor_stop.is_set():
             if self._game_monitor_stop.wait(timeout=self.GAME_POLL_INTERVAL_S):
                 break
             try:
+                now_wall, now_mono = time.time(), time.monotonic()
+                slept = self._sleep_gap(last_wall, last_mono, now_wall, now_mono)
+                last_wall, last_mono = now_wall, now_mono
+                resume_detected = slept is not None
+
                 game_id = self._detect_running_game_appid()
                 ac = ac_mod.get_ac_power_status()
                 per_game = self.persistent.get("per_game_profiles_enabled", True)
@@ -229,36 +255,134 @@ class Plugin:
                     and ac != self._last_ac_power_state
                 )
 
-                if not game_changed and not ac_changed:
+                switched = False
+                if game_changed or ac_changed:
+                    if game_changed:
+                        decky_plugin.logger.info(
+                            f"Game monitor: game changed "
+                            f"{self._last_detected_game_id!r} -> {effective_game_id!r}"
+                        )
+                    if ac_changed:
+                        prev = self._last_ac_power_state
+                        decky_plugin.logger.info(
+                            f"Game monitor: AC power changed "
+                            f"{'AC' if prev else 'Battery'} -> "
+                            f"{'AC' if ac else 'Battery'}"
+                        )
+
+                    self._last_detected_game_id = effective_game_id
+                    self._last_ac_power_state = ac
+
+                    # Persist the last game id so initialize() can resume
+                    # the right profile after a plugin restart.
+                    self.persistent.set("last_game_id", effective_game_id)
+
+                    profile_id = make_profile_id(effective_game_id, ac)
+                    self.switch_active_profile(profile_id)
+                    switched = True
+
+                # A profile switch just wrote the limits itself, so the next
+                # verification can wait a full interval.
+                if switched:
+                    self._tdp_ticks_since_check = 0
                     continue
 
-                if game_changed:
-                    decky_plugin.logger.info(
-                        f"Game monitor: game changed "
-                        f"{self._last_detected_game_id!r} -> {effective_game_id!r}"
-                    )
-                if ac_changed:
-                    prev = self._last_ac_power_state
-                    decky_plugin.logger.info(
-                        f"Game monitor: AC power changed "
-                        f"{'AC' if prev else 'Battery'} -> "
-                        f"{'AC' if ac else 'Battery'}"
-                    )
-
-                self._last_detected_game_id = effective_game_id
-                self._last_ac_power_state = ac
-
-                # Persist the last game id so initialize() can resume
-                # the right profile after a plugin restart.
-                self.persistent.set("last_game_id", effective_game_id)
-
-                profile_id = make_profile_id(effective_game_id, ac)
-                self.switch_active_profile(profile_id)
+                self._tdp_ticks_since_check += 1
+                if resume_detected or self._tdp_ticks_since_check >= self.TDP_VERIFY_TICKS:
+                    self._tdp_ticks_since_check = 0
+                    self._verify_tdp_limit(resume=resume_detected)
             except Exception as exc:
                 decky_plugin.logger.warning(
                     f"Game monitor poll error (non-fatal): {exc}"
                 )
         decky_plugin.logger.info("Backend game monitor thread stopped")
+
+    def _sleep_gap(self, last_wall: float, last_mono: float,
+                   now_wall: float, now_mono: float) -> Optional[float]:
+        """Seconds the machine spent suspended, or None if it stayed awake.
+
+        CLOCK_MONOTONIC stops while the machine sleeps, wall-clock does not,
+        so a suspend/resume shows up as wall time advancing far more than
+        monotonic time. Detecting resume matters because the firmware re-runs
+        its power-limit routine on wake; waiting for the next scheduled check
+        would leave the hardware at firmware limits in the meantime.
+        """
+        gap = (now_wall - last_wall) - (now_mono - last_mono)
+        return gap if gap > self.SLEEP_JUMP_S else None
+
+    def _arm_tdp_watchdog(self) -> None:
+        """Re-enable drift enforcement after a deliberate TDP change.
+
+        The watchdog stands down when the firmware keeps overriding a value,
+        so it can't settle into a write loop. A user moving the slider, or a
+        profile switch that writes the limits, is fresh intent and must
+        restart enforcement even when the watt value is unchanged.
+        """
+        self._tdp_disagree_count = 0
+        self._tdp_give_up_logged = False
+        self._tdp_last_assert = None
+
+    def _verify_tdp_limit(self, resume: bool = False) -> None:
+        """Re-assert the profile's watt value when the firmware moved it.
+
+        EmdAcpi firmware runs its own power-limit routine (E004) on EC
+        availability at boot and every resume, on AC adapter changes, on
+        battery status changes, and on an unrelated EC query. That routine
+        branches on battery percentage, so crossing 50% or 20% retunes the
+        limits without any AC-state change the game monitor would notice.
+        Anything else that writes the SMU directly has the same effect.
+
+        Rather than enumerate triggers, compare the live STAPM limit against
+        the profile and re-assert when they disagree. Profiles with no TDP
+        set are left alone: there the firmware is meant to own the limits.
+        """
+        with self._profile_lock:
+            watts = self.current_profile.tdp
+        if watts is None:
+            return
+        caps = self.capabilities
+        if not caps or not caps.power_control.native_tdp_available:
+            return
+
+        live = tdp_mod.get_tdp_native()
+        if live is None:
+            # Unreadable (Secure Boot, no /dev/mem, ryzenadj missing). Not
+            # an error to report every tick, so stay quiet.
+            return
+
+        if abs(live - watts) <= self.TDP_TOLERANCE_W:
+            self._tdp_disagree_count = 0
+            self._tdp_give_up_logged = False
+            return
+
+        # The limit moved. If we already asserted this exact value and the
+        # firmware immediately moved it again, something else owns the SMU;
+        # stop writing so the log and the SMU mailbox are not flooded.
+        if self._tdp_last_assert == watts:
+            self._tdp_disagree_count += 1
+            if self._tdp_disagree_count >= self.TDP_MAX_FAILED_ASSERTS:
+                if not self._tdp_give_up_logged:
+                    self._tdp_give_up_logged = True
+                    decky_plugin.logger.warning(
+                        f"TDP still reading {live}W after {self._tdp_disagree_count} "
+                        f"re-assert attempts of {watts}W; leaving it alone. Another "
+                        f"tool or the firmware is overriding PowerDeck. Setting a "
+                        f"new TDP re-enables enforcement."
+                    )
+                return
+        else:
+            self._tdp_last_assert = watts
+            self._tdp_disagree_count = 0
+            self._tdp_give_up_logged = False
+
+        decky_plugin.logger.info(
+            f"TDP drift: firmware reports {live}W, profile wants {watts}W"
+            f"{' (after resume)' if resume else ''}; re-applying"
+        )
+        if not self._apply_field("tdp", watts):
+            decky_plugin.logger.warning("TDP re-apply failed")
+            return
+        self._tdp_last_assert = watts
 
     # ── profile switching ───────────────────────────────────────────
 
@@ -294,6 +418,8 @@ class Plugin:
 
         # Apply outside the lock to avoid holding it during slow hardware I/O.
         self._apply_profile_full(profile_to_apply)
+        # A profile switch is deliberate intent, so re-arm drift enforcement.
+        self._arm_tdp_watchdog()
         return profile_to_apply
 
     def _snap_profile_to_hardware(self, profile: PowerProfile) -> bool:
@@ -605,6 +731,10 @@ class Plugin:
                 )
                 continue
             setattr(profile_data, key, value)
+            if key == "tdp":
+                # The user just chose this watt value; enforce it even if the
+                # watchdog had stood down against the same number.
+                self._arm_tdp_watchdog()
             # The ACPI platform profile rewrites the SMU power table for the
             # mode it selects. Restore the profile's own watt value so the
             # slider keeps describing the hardware after a profile change.
@@ -615,6 +745,8 @@ class Plugin:
                         "apply_settings: TDP re-apply after platform profile "
                         "change failed"
                     )
+                else:
+                    self._arm_tdp_watchdog()
         self.profile_store.save(profile_id, profile_data)
         if any_failure:
             decky_plugin.logger.warning("apply_settings: some fields were not applied")

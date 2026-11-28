@@ -341,6 +341,211 @@ class PlatformProfileOrderingTests(unittest.TestCase):
         self.assertLess(order.index("platformProfile"), order.index("tdp"))
 
 
+class SmuParsingTests(unittest.TestCase):
+    """get_tdp_native() is the read primitive the drift watchdog depends on.
+    It was silently returning None for every invocation: the parser split the
+    ryzenadj -i line on whitespace and took the token after the limit name,
+    which in the pipe-table format is "|", so int() always raised."""
+
+    TABLE = (
+        "| SMU BIOS INTERFACE VERSION | 4.000 | N/A |\n"
+        "| STAPM LIMIT         |   132.000 | stapm-limit        |\n"
+        "| STAPM VALUE         |    72.514 |                    |\n"
+        "| PPT LIMIT FAST      |   160.000 | fast-limit         |\n"
+        "| PPT LIMIT SLOW      |   154.000 | slow-limit         |\n"
+        "| PPT LIMIT APU       |   120.000 | apu-slow-limit     |\n"
+    )
+    LEGACY = "STAPM LIMIT: 132000\nPPT LIMIT FAST: 160000\n"
+
+    def test_parses_pipe_table(self):
+        info = tdp_mod.parse_smu_info(self.TABLE)
+        self.assertEqual(info["STAPM LIMIT"], 132.0)
+        self.assertEqual(info["PPT LIMIT FAST"], 160.0)
+
+    def test_parses_legacy_milliwatt_format(self):
+        info = tdp_mod.parse_smu_info(self.LEGACY)
+        self.assertEqual(info["STAPM LIMIT"], 132.0)
+
+    def test_ignores_unparseable_lines(self):
+        self.assertEqual(tdp_mod.parse_smu_info("nothing here\n\n"), {})
+        self.assertEqual(tdp_mod.parse_smu_info(""), {})
+
+    def test_get_tdp_native_reads_stapm(self):
+        with mock.patch.object(tdp_mod, "_find_ryzenadj", return_value="/bin/ryzenadj"), \
+             mock.patch.object(tdp_mod.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, self.TABLE, "")
+            self.assertEqual(tdp_mod.get_tdp_native(), 132)
+
+    def test_get_tdp_native_none_on_failure(self):
+        with mock.patch.object(tdp_mod, "_find_ryzenadj", return_value="/bin/ryzenadj"), \
+             mock.patch.object(tdp_mod.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, "", "no /dev/mem")
+            self.assertIsNone(tdp_mod.get_tdp_native())
+
+
+class TdpDriftWatchdogTests(unittest.TestCase):
+    """EmdAcpi firmware re-runs its power-limit routine on resume, on AC
+    changes, on battery status changes, and on battery-percentage thresholds
+    inside the routine itself. A watt value PowerDeck wrote is overwritten.
+    The watchdog compares live STAPM against the profile and re-asserts."""
+
+    def _plugin(self, watts, live):
+        p = plugin_module.Plugin()
+        p.__dict__.pop("capabilities", None)
+        p.capabilities = _caps(active_method="native_tdp", native=True,
+                               plat_profile=True, vendor="amd")
+        p.current_profile = PowerProfile()
+        p.current_profile.tdp = watts
+        p._writes = []
+        p._apply_field = lambda key, value: (p._writes.append((key, value)), True)[1]
+        return p
+
+    def _with_live(self, live):
+        return mock.patch.object(tdp_mod, "get_tdp_native", return_value=live)
+
+    def test_reasserts_when_firmware_moved_the_limit(self):
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(90):
+            p._verify_tdp_limit()
+        self.assertEqual(p._writes, [("tdp", 65)])
+
+    def test_writes_nothing_when_limit_matches(self):
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(65):
+            p._verify_tdp_limit()
+        self.assertEqual(p._writes, [])
+
+    def test_tolerance_allows_one_watt_quantisation(self):
+        """SMU values are quantised; 1W off must not trigger a write."""
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(66):
+            p._verify_tdp_limit()
+        self.assertEqual(p._writes, [])
+
+    def test_two_watts_off_does_trigger(self):
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(67):
+            p._verify_tdp_limit()
+        self.assertEqual(p._writes, [("tdp", 65)])
+
+    def test_untouched_when_profile_has_no_tdp(self):
+        """A profile with tdp=None means the firmware owns the limits."""
+        p = self._plugin(watts=None, live=None)
+        with self._with_live(132):
+            p._verify_tdp_limit()
+        self.assertEqual(p._writes, [])
+
+    def test_silent_when_smu_unreadable(self):
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(None):
+            p._verify_tdp_limit()
+        self.assertEqual(p._writes, [])
+
+    def test_gives_up_instead_of_looping(self):
+        """If the firmware keeps winning, stop writing."""
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(132):
+            for _ in range(20):
+                p._verify_tdp_limit()
+        self.assertLessEqual(len(p._writes), plugin_module.Plugin.TDP_MAX_FAILED_ASSERTS)
+        self.assertGreater(len(p._writes), 0)
+
+    def test_give_up_warning_is_logged_once(self):
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(132):
+            for _ in range(20):
+                p._verify_tdp_limit()
+        with mock.patch.object(plugin_module.decky_plugin, "logger") as log:
+            for _ in range(20):
+                p._verify_tdp_limit()
+        warnings = [c for c in log.warning.call_args_list
+                    if "leaving it alone" in str(c)]
+        self.assertEqual(len(warnings), 0,
+                         "already-armed give-up must not re-warn every check")
+
+    def test_new_tdp_value_rearms_enforcement(self):
+        """After giving up, a different watt target must be tried again."""
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(132):
+            for _ in range(20):
+                p._verify_tdp_limit()
+        self.assertTrue(p._tdp_give_up_logged)
+        before = len(p._writes)
+        p.current_profile.tdp = 45
+        with self._with_live(132):
+            p._verify_tdp_limit()
+        self.assertGreater(len(p._writes), before)
+        self.assertFalse(p._tdp_give_up_logged)
+
+    def test_matching_limit_clears_the_latch(self):
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(132):
+            for _ in range(20):
+                p._verify_tdp_limit()
+        with self._with_live(65):
+            p._verify_tdp_limit()
+        self.assertFalse(p._tdp_give_up_logged)
+        self.assertEqual(p._tdp_disagree_count, 0)
+
+    def test_apply_settings_rearms_for_the_same_value(self):
+        """The log tells the user a new TDP re-enables enforcement. Moving
+        the slider back to the same number must actually do that."""
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(132):
+            for _ in range(20):
+                p._verify_tdp_limit()
+        self.assertTrue(p._tdp_give_up_logged)
+        stuck = len(p._writes)
+
+        p.profile_store = mock.MagicMock()
+        p.current_profile_id = "default_ac"
+        with mock.patch.object(plugin_module.platform_profile_mod, "set_profile",
+                               return_value=True):
+            _run(p.apply_settings({"tdp": 65}))
+        self.assertFalse(p._tdp_give_up_logged)
+        with self._with_live(132):
+            p._verify_tdp_limit()
+        self.assertGreater(len(p._writes), stuck)
+
+    def test_profile_switch_rearms(self):
+        p = self._plugin(watts=65, live=None)
+        with self._with_live(132):
+            for _ in range(20):
+                p._verify_tdp_limit()
+        self.assertTrue(p._tdp_give_up_logged)
+        p._arm_tdp_watchdog()
+        self.assertFalse(p._tdp_give_up_logged)
+        self.assertIsNone(p._tdp_last_assert)
+
+    def test_skipped_without_native_tdp(self):
+        p = self._plugin(watts=65, live=None)
+        p.capabilities.power_control.native_tdp_available = False
+        with self._with_live(90):
+            p._verify_tdp_limit()
+        self.assertEqual(p._writes, [])
+
+
+class ResumeDetectionTests(unittest.TestCase):
+    """A suspend shows up as wall-clock advancing further than monotonic."""
+
+    def _gap(self, dw, dm):
+        return plugin_module.Plugin()._sleep_gap(1000.0, 500.0,
+                                                 1000.0 + dw, 500.0 + dm)
+
+    def test_detects_suspend(self):
+        # 300s of wall time passed while monotonic advanced only 5s
+        self.assertIsNotNone(self._gap(300, 5))
+
+    def test_normal_poll_is_not_a_suspend(self):
+        self.assertIsNone(self._gap(5, 5))
+
+    def test_backward_clock_correction_is_not_a_suspend(self):
+        self.assertIsNone(self._gap(-30, 5))
+
+    def test_small_drift_is_not_a_suspend(self):
+        self.assertIsNone(self._gap(10, 5))
+
+
 class ApplySettingsTests(unittest.TestCase):
     """D1: apply_settings must (a) return False when a write fails, and
     (b) NOT persist the rejected value to disk."""
