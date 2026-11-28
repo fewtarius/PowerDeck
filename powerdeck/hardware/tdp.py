@@ -16,9 +16,10 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 import shutil
 import subprocess
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .._env import clean_env
 from ._sysfs import file_exists, read_sysfs, write_sysfs
@@ -232,23 +233,63 @@ def set_tdp(
     return False, "soft_fallback"
 
 
-def get_tdp_native() -> Optional[int]:
-    """Return current STAPM limit in watts by parsing ryzenadj -i output."""
+def parse_smu_info(stdout: str) -> Dict[str, float]:
+    """Parse ``ryzenadj -i`` output into ``{name: watts}``.
+
+    Two output shapes are in the wild. Current ryzenadj prints a
+    pipe-delimited table (``| STAPM LIMIT | 132.000 | stapm-limit |``) in
+    watts; older builds printed bare ``name: value`` lines in milliwatts.
+    Splitting on whitespace and taking the token after the name yields "|"
+    for the table format, so the pipes have to come out first.
+
+    Values are normalised to watts. A parsed number >= 1000 is treated as
+    milliwatts: no part is rated at 1000 W, and no real limit is below 1 W,
+    so the two scales cannot collide.
+    """
+    info: Dict[str, float] = {}
+    for line in (stdout or "").splitlines():
+        if "|" in line:
+            match = re.match(r"^\|\s*([A-Za-z][A-Za-z0-9 ]+?)\s*\|\s*([0-9]+(?:\.[0-9]+)?)\s*\|", line)
+        else:
+            match = re.match(r"^\s*([A-Za-z][A-Za-z0-9_ ]+?)\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", line)
+        if not match:
+            continue
+        try:
+            value = float(match.group(2))
+        except ValueError:
+            continue
+        if value >= 1000:
+            value /= 1000.0
+        info[match.group(1).strip().upper()] = value
+    return info
+
+
+def get_smu_info() -> Optional[Dict[str, float]]:
+    """Read the live SMU power table. None when ryzenadj cannot run.
+
+    Uncached on purpose: callers use this to watch for the firmware moving
+    limits underneath PowerDeck.
+    """
     path = _find_ryzenadj()
     if not path:
         return None
     try:
-        result = subprocess.run([path, "-i"], capture_output=True, timeout=5, text=True,
-                               env=clean_env())
-        for line in result.stdout.splitlines():
-            if "STAPM LIMIT" in line.upper():
-                parts = line.split()
-                for i, p in enumerate(parts):
-                    if "LIMIT" in p.upper() and i + 1 < len(parts):
-                        try:
-                            return int(parts[i + 1]) // 1000
-                        except ValueError:
-                            continue
+        result = subprocess.run([path, "-i"], capture_output=True, timeout=5,
+                                text=True, env=clean_env())
     except (subprocess.SubprocessError, FileNotFoundError):
         return None
-    return None
+    if result.returncode != 0:
+        return None
+    info = parse_smu_info(result.stdout)
+    return info or None
+
+
+def get_tdp_native() -> Optional[int]:
+    """Return the live STAPM limit in watts, or None if unreadable."""
+    info = get_smu_info()
+    if not info:
+        return None
+    stapm = info.get("STAPM LIMIT")
+    if stapm is None or stapm <= 0:
+        return None
+    return int(round(stapm))

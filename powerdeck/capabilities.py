@@ -383,7 +383,9 @@ def _ryzenadj_smu_info() -> Dict[str, float]:
     """Read the SMU power table through ryzenadj. Cached.
 
     Returns a ``{name: watts}`` mapping, empty when the SMU is unreachable
-    (no /dev/mem, Secure Boot, Intel, or no ryzenadj binary).
+    (no /dev/mem, Secure Boot, Intel, or no ryzenadj binary). Cached because
+    detection runs once per plugin start; use
+    ``tdp.get_smu_info()`` when the limits need to be re-read.
     """
     global _SMU_INFO_CACHE
     if _SMU_INFO_CACHE is not None:
@@ -395,25 +397,11 @@ def _ryzenadj_smu_info() -> Dict[str, float]:
         return info
 
     try:
-        from .hardware.tdp import _find_ryzenadj
+        from .hardware.tdp import get_smu_info
 
-        path = _find_ryzenadj()
-        if not path:
-            return info
-        out = subprocess.run(
-            [path, "-i"], capture_output=True, text=True, timeout=5, env=clean_env()
-        )
+        info = get_smu_info() or {}
     except Exception:
-        return info
-
-    for line in (out.stdout or "").splitlines():
-        m = re.match(r"^\|\s*([A-Z][A-Z0-9 ]+?)\s*\|\s*([0-9.]+)\s*\|", line)
-        if not m:
-            continue
-        try:
-            info[m.group(1).strip()] = float(m.group(2))
-        except ValueError:
-            continue
+        info = {}
     _SMU_INFO_CACHE = info
     return info
 
