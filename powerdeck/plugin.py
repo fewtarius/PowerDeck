@@ -329,6 +329,21 @@ class Plugin:
         # current mode untouched — never override a state the user hasn't
         # explicitly chosen. New battery profiles now set pstateMode="active"
         # via default_profile() so EPP + governor are honored.
+        #
+        # The ACPI platform profile runs next, before TDP. On EmdAcpi
+        # hardware the kernel driver routes the write through the firmware's
+        # own power-mode method, which rewrites the entire SMU power table
+        # for the selected mode (132/160/154 W on the N161L in performance).
+        # ROG Ally's amd_pmf behaves the same way. Applying it after ryzenadj
+        # would discard the user's watt value inside the same pass.
+        if profile.platformProfile:
+            self._apply_field("platformProfile", profile.platformProfile)
+            if profile.tdp is not None:
+                decky_plugin.logger.info(
+                    f"profile sets platformProfile={profile.platformProfile!r} and "
+                    f"tdp={profile.tdp}W: platform profile applied first, ryzenadj "
+                    f"overrides the firmware power limits it wrote"
+                )
         # TDP / native path
         self._apply_field("tdp", profile.tdp)
         # CPU
@@ -350,9 +365,7 @@ class Plugin:
         self._apply_field("pcieAspm", profile.pcieAspm)
         self._apply_field("pciRuntimePm", profile.pciRuntimePm)
         self._apply_field("wifiPowerSave", profile.wifiPowerSave)
-        # Platform profile / ROG Ally extras
-        if profile.platformProfile:
-            self._apply_field("platformProfile", profile.platformProfile)
+        # ROG Ally extras
         if profile.thermalPolicy is not None:
             self._apply_field("thermalPolicy", profile.thermalPolicy)
         return True
@@ -592,6 +605,16 @@ class Plugin:
                 )
                 continue
             setattr(profile_data, key, value)
+            # The ACPI platform profile rewrites the SMU power table for the
+            # mode it selects. Restore the profile's own watt value so the
+            # slider keeps describing the hardware after a profile change.
+            if key == "platformProfile" and profile_data.tdp is not None:
+                if not self._apply_field("tdp", profile_data.tdp):
+                    any_failure = True
+                    decky_plugin.logger.warning(
+                        "apply_settings: TDP re-apply after platform profile "
+                        "change failed"
+                    )
         self.profile_store.save(profile_id, profile_data)
         if any_failure:
             decky_plugin.logger.warning("apply_settings: some fields were not applied")

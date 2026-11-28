@@ -286,6 +286,61 @@ class PStateModeMigrationTests(unittest.TestCase):
                          "must NOT write pstateMode when profile has pstateMode=None")
 
 
+class PlatformProfileOrderingTests(unittest.TestCase):
+    """The ACPI platform profile routes into firmware that rewrites the
+    whole SMU power table (EmdAcpi EPWR/E004, ROG Ally amd_pmf). Applying
+    it after ryzenadj discards the user's watt value inside one pass."""
+
+    def _plugin(self, order):
+        p = plugin_module.Plugin()
+        p.__dict__.pop("capabilities", None)
+        p.capabilities = _caps(active_method="native_tdp", native=True,
+                               plat_profile=True, vendor="amd")
+        p._applier = lambda key: (lambda value: (order.append(key), True)[1])
+        return p
+
+    def test_platform_profile_applied_before_tdp(self):
+        order = []
+        p = self._plugin(order)
+        profile = PowerProfile()
+        profile.platformProfile = "balanced"
+        profile.tdp = 65
+        p._apply_profile_full(profile)
+        self.assertIn("platformProfile", order)
+        self.assertIn("tdp", order)
+        self.assertLess(order.index("platformProfile"), order.index("tdp"),
+                        "platform profile must not overwrite the SMU limits "
+                        "ryzenadj wrote")
+
+    def test_tdp_applied_when_no_platform_profile(self):
+        order = []
+        p = self._plugin(order)
+        profile = PowerProfile()
+        profile.platformProfile = None
+        profile.tdp = 45
+        p._apply_profile_full(profile)
+        self.assertEqual(order.count("platformProfile"), 0)
+        self.assertIn("tdp", order)
+
+    def test_apply_settings_reapplies_tdp_after_profile_change(self):
+        """A standalone platformProfile write must restore the profile's own
+        watts, otherwise the slider stops describing the hardware."""
+        order = []
+        p = self._plugin(order)
+        profile = PowerProfile()
+        profile.tdp = 65
+        profile.platformProfile = "balanced"
+        p.current_profile = profile
+        p.current_profile_id = "default_ac"
+        p.profile_store = mock.MagicMock()
+        ok = asyncio.run(p.apply_settings({"platformProfile": "performance"}))
+        self.assertTrue(ok)
+        self.assertGreater(order.count("tdp"), 0,
+                           "watts must be re-applied after the platform "
+                           "profile rewrote the SMU table")
+        self.assertLess(order.index("platformProfile"), order.index("tdp"))
+
+
 class ApplySettingsTests(unittest.TestCase):
     """D1: apply_settings must (a) return False when a write fails, and
     (b) NOT persist the rejected value to disk."""
