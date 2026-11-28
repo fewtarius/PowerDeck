@@ -21,6 +21,39 @@ jobs:
         with:
           submodules: 'recursive'
 
+      # Fail before the expensive build when the tag and VERSION disagree.
+      # update-version.sh --sync deliberately keeps VERSION as it is, so a tag
+      # pointing at a commit whose VERSION was never bumped produces a package
+      # reporting an older version than the release it shipped under.
+      # updates.py compares with != rather than semver, so those installs keep
+      # offering the same update forever and re-installing never resolves it.
+      # v1.0.90 shipped reporting 1.0.89 this way.
+      - name: Verify VERSION matches the release tag
+        run: |
+          if [ ! -f VERSION ]; then
+            echo "::error::VERSION file missing; the package would report 'unknown'"
+            exit 1
+          fi
+          VERSION=$(tr -d '\n\r' < VERSION)
+          if ! printf '%s' "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::VERSION '$VERSION' is not in X.Y.Z form"
+            exit 1
+          fi
+          case "$GITHUB_REF" in
+            refs/tags/v*)
+              TAG="${GITHUB_REF#refs/tags/v}"
+              if [ "$VERSION" != "$TAG" ]; then
+                echo "::error::tag is v$TAG but the VERSION file says $VERSION"
+                echo "::error::cut the version-bump commit, point the tag at it, and re-push."
+                exit 1
+              fi
+              echo "OK: VERSION $VERSION matches tag v$TAG"
+              ;;
+            *)
+              echo "Branch push ($GITHUB_REF): no tag to compare against. VERSION=$VERSION"
+              ;;
+          esac
+
       - name: Install system dependencies for RyzenAdj
         run: |
           sudo apt-get update
