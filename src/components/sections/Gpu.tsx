@@ -32,11 +32,34 @@ export function GpuSection() {
   if (!state) return null;
   const device = state.device_info;
   const profile = state.current_profile;
+  const profileMode = profile.gpuMode ?? "auto";
+
+  // Live hardware mode first, saved profile only as fallback. amdgpu
+  // re-initialises DPM state on resume and a same-value write is a no-op,
+  // so the GPU can be running something other than what the profile says.
+  // Reading the profile alone showed a mode the hardware was not in, which
+  // made "set it to Auto and back" look like the only way to apply a change.
+  const liveMode = state.capabilities.gpu_mode ?? null;
+
+  // power_dpm_force_performance_level has one "manual" level that both the
+  // range and fixed modes write, so a live "range" is consistent with a
+  // "fixed" profile and must not be reported as drift or swap the controls.
+  const liveIsFixedCompatible = liveMode === "range" && profileMode === "fixed";
+  const drifting =
+    !!liveMode && !liveIsFixedCompatible && liveMode !== profileMode;
+
   const modes = availableModes(device.isJELOS);
-  const mode = profile.gpuMode || "auto";
+  // Point the slider at the hardware whenever that mode is one this build
+  // offers. A mode it hides (for example a "performance" profile on a
+  // non-JELOS build) gets no phantom notch - the thumb stays on the profile
+  // value and the description still reports what the hardware says.
+  const showLive = drifting && !!liveMode && modes.includes(liveMode);
+  const mode = showLive ? (liveMode as string) : profileMode;
   const modeIdx = Math.max(0, modes.indexOf(mode));
   const modeLabel = MODE_LABELS[mode] ?? mode;
-  const modeDesc = MODE_DESCRIPTIONS[mode] ?? "";
+  const modeDesc = drifting
+    ? `Hardware reports ${MODE_LABELS[liveMode ?? ""] ?? liveMode}. Select again to re-apply.`
+    : MODE_DESCRIPTIONS[mode] ?? "";
 
   const minFreq = device.min_gpu_freq;
   const maxFreq = device.max_gpu_freq;

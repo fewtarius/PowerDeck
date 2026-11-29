@@ -147,6 +147,7 @@ export interface BackendState {
     governors: string[];
     governor: string | null;
     epp: string | null;
+    gpu_mode: string | null;
     platform_profile: string | null;
     fan_profiles: string[];
     tdp_limits: {

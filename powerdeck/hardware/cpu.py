@@ -245,9 +245,31 @@ def set_smt(enabled: bool) -> bool:
     return write_sysfs(path, "on" if enabled else "off")
 
 
+def _hotpluggable_paths() -> List[str]:
+    """cpuN/online files, in CPU order.
+
+    cpu0 never has an ``online`` file - it cannot be taken offline - so
+    this list is one shorter than the logical CPU count.
+    """
+    return sorted(
+        glob.glob(os.path.join(CPU_ROOT, "cpu[0-9]*/online")),
+        key=lambda p: int(p.split("/cpu")[-1].split("/")[0]),
+    )
+
+
 def get_online_cores() -> int:
-    count = 0
-    for path in _cpu_paths("cpu*/online"):
+    """Logical CPUs currently online.
+
+    cpu0 has no ``online`` file and is always up, so counting only the
+    readable files under-reports by one. That made the core slider lie:
+    asking for 4 cores brought cpu1-4 online *plus* cpu0, giving 5, while
+    the readback agreed with the request and hid the discrepancy.
+    """
+    paths = _hotpluggable_paths()
+    if not paths:
+        return max(1, len(glob.glob(os.path.join(CPU_ROOT, "cpu[0-9]*"))))
+    count = 1  # cpu0
+    for path in paths:
         try:
             if int(read_sysfs(path, "0")):
                 count += 1
@@ -257,17 +279,20 @@ def get_online_cores() -> int:
 
 
 def set_online_cores(n: int) -> bool:
-    """Take n cores online (the rest offline). 1 <= n <= available."""
-    paths = sorted(
-        glob.glob(os.path.join(CPU_ROOT, "cpu[0-9]*/online")),
-        key=lambda p: int(p.split("/cpu")[-1].split("/")[0]),
-    )
+    """Bring n logical CPUs online (the rest offline). 1 <= n <= available.
+
+    cpu0 is always online and has no knob, so only n-1 of the
+    hotpluggable CPUs are brought up.
+    """
+    paths = _hotpluggable_paths()
     if not paths:
         return False
-    n = max(1, min(n, len(paths)))
+    total = len(paths) + 1
+    n = max(1, min(n, total))
+    keep_hot = n - 1
     success = False
     for idx, path in enumerate(paths):
-        target = "1" if idx < n else "0"
+        target = "1" if idx < keep_hot else "0"
         if write_sysfs(path, target):
             success = True
     return success

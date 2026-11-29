@@ -1,7 +1,7 @@
 """GPU power/clock control.
 
 AMD:
-  power_dpm_force_performance_level: "auto" | "low" | "high" | "balanced"
+  power_dpm_force_performance_level: "auto" | "low" | "high" | "manual"
   pp_dpm_sclk: 0..N DPM states; min/max set via pp_dpm_sclk.
 Intel:
   gt_min_freq_mhz / gt_max_freq_mhz
@@ -32,13 +32,74 @@ def _cards(pattern: str) -> List[str]:
     return sorted(glob.glob(pattern))
 
 
-def get_mode() -> str:
-    """Approximate the current GPU mode from sysfs.
+# amdgpu only accepts these four values in power_dpm_force_performance_level.
+# "balanced" is not one of them; a write of it returns EINVAL.
+AMD_LEVELS = ("auto", "low", "high", "manual")
 
-    "performance" / "high" -> "performance"; "low" -> "battery";
-    "manual" -> "range"; otherwise "auto".
+MODE_TO_LEVEL = {
+    "battery": "low",
+    "auto": "auto",
+    "performance": "high",
+    "range": "manual",
+    "fixed": "manual",
+}
+
+
+def _dpm_paths() -> List[str]:
+    """Every card that actually exposes the DPM level file.
+
+    The card* glob also matches connector directories (card0-DP-1,
+    card0-eDP-1, card0-Writeback-1) which have no device-level power
+    files, so a plain glob hits non-GPU entries first on some systems.
     """
-    level = read_sysfs(_cards(DPM_LEVEL)[0] if _cards(DPM_LEVEL) else "", "auto")
+    return [p for p in _cards(DPM_LEVEL) if file_exists(p)]
+
+
+def _dpm_path() -> Optional[str]:
+    """The primary card's DPM file, used for readback.
+
+    The UI shows one mode, so it reports the first card, matching what
+    get_mode() has always done. Writers fan out to every card.
+    """
+    paths = _dpm_paths()
+    return paths[0] if paths else None
+
+
+def get_level(path: Optional[str] = None) -> Optional[str]:
+    """Raw power_dpm_force_performance_level, or None if not present.
+
+    The file reads "auto [low] high manual" with the active value
+    bracketed; drivers that do not list the alternatives print the bare
+    active level.
+    """
+    if path is None:
+        path = _dpm_path()
+    if not path:
+        return None
+    raw = read_sysfs(path, "")
+    m = re.search(r"\[([a-z]+)\]", raw)
+    if m:
+        return m.group(1)
+    for token in raw.split():
+        if token in AMD_LEVELS:
+            return token
+    return None
+
+
+def get_mode() -> Optional[str]:
+    """Current GPU mode read from hardware, or None when unreadable.
+
+    "high" -> "performance"; "low" -> "battery"; "manual" -> "range";
+    "auto" -> "auto".  Returns None on hardware with no DPM file (Intel)
+    so callers can fall back to the saved profile instead of being told
+    the mode is "auto" when nothing was actually read.
+
+    "manual" cannot distinguish "range" from "fixed" - both write the
+    same level - so it always reports "range".
+    """
+    level = get_level()
+    if level is None:
+        return None
     if level == "high":
         return MODE_PERFORMANCE
     if level == "low":
@@ -49,17 +110,21 @@ def get_mode() -> str:
 
 
 def set_mode(mode: str) -> bool:
-    level_map = {
-        "battery": "low",
-        "auto": "auto",
-        "performance": "high",
-        "range": "manual",
-        "fixed": "manual",
-    }
-    level = level_map.get(mode)
+    """Select a GPU power mode.
+
+    amdgpu's write handler returns early when the requested level equals
+    the level it already holds, so re-writing the same value is a no-op
+    that still reports success. After suspend the driver re-initialises
+    DPM state, which means a profile re-apply carrying the same mode as
+    before leaves the clocks clamped at whatever the resume path picked.
+    That is why moving the slider to Auto and back "fixed" it by hand.
+    Break the early return by dropping to "auto" first, so a re-apply
+    always produces a real transition.
+    """
+    level = MODE_TO_LEVEL.get(mode)
     if not level:
         return False
-    paths = _cards(DPM_LEVEL)
+    paths = _dpm_paths()
     if not paths:
         # Intel: no power_dpm_force_performance_level sysfs.  On Intel
         # GPUs, "range" and "fixed" are controlled entirely via
@@ -68,6 +133,8 @@ def set_mode(mode: str) -> bool:
         return True
     success = False
     for path in paths:
+        if get_level(path) == level and level != "auto":
+            write_sysfs(path, "auto")
         if write_sysfs(path, level):
             success = True
     return success

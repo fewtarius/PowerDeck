@@ -70,11 +70,17 @@ class Plugin:
         # RLock allows re-entrant acquisition (e.g. apply_settings -> switch_active_profile).
         self._profile_lock = threading.RLock()
 
-        # Firmware limit drift detection. See _verify_tdp_limit().
+        # Firmware/hardware limit drift detection. See _verify_tdp_limit().
         self._tdp_ticks_since_check = 0
         self._tdp_last_assert: Optional[int] = None
         self._tdp_disagree_count = 0
         self._tdp_give_up_logged = False
+        # GPU mode and governor/EPP drift. Same stand-down rule as TDP so
+        # the monitor cannot fight the kernel or another tool in a loop.
+        self._gpu_disagree_count = 0
+        self._gpu_give_up_logged = False
+        self._cpu_disagree_count = 0
+        self._cpu_give_up_logged = False
 
     # ── lifecycle ────────────────────────────────────────────────────
 
@@ -194,7 +200,7 @@ class Plugin:
     TDP_TOLERANCE_W = 1
     # Stop re-asserting if the firmware keeps winning, so the watchdog cannot
     # settle into a write loop and flood the log.
-    TDP_MAX_FAILED_ASSERTS = 5
+    DRIFT_MAX_FAILED_ASSERTS = 5
 
     def _detect_running_game_appid(self) -> str:
         """Scan the process table for a launched Steam game.
@@ -291,6 +297,15 @@ class Plugin:
                 if resume_detected or self._tdp_ticks_since_check >= self.TDP_VERIFY_TICKS:
                     self._tdp_ticks_since_check = 0
                     self._verify_tdp_limit(resume=resume_detected)
+                    # Resume is when the kernel and firmware re-own the
+                    # hardware, so verify the rest of the profile then too.
+                    # On a steady tick only TDP is checked: it is the value
+                    # EmdAcpi firmware rewrites unprompted, while GPU mode
+                    # and governor/EPP move only on resume or via another
+                    # tool, and re-reading them every 5s buys nothing.
+                    if resume_detected:
+                        self._verify_gpu_mode(resume=True)
+                        self._verify_cpu_hints(resume=True)
             except Exception as exc:
                 decky_plugin.logger.warning(
                     f"Game monitor poll error (non-fatal): {exc}"
@@ -360,7 +375,7 @@ class Plugin:
         # stop writing so the log and the SMU mailbox are not flooded.
         if self._tdp_last_assert == watts:
             self._tdp_disagree_count += 1
-            if self._tdp_disagree_count >= self.TDP_MAX_FAILED_ASSERTS:
+            if self._tdp_disagree_count >= self.DRIFT_MAX_FAILED_ASSERTS:
                 if not self._tdp_give_up_logged:
                     self._tdp_give_up_logged = True
                     decky_plugin.logger.warning(
@@ -383,6 +398,110 @@ class Plugin:
             decky_plugin.logger.warning("TDP re-apply failed")
             return
         self._tdp_last_assert = watts
+
+    def _verify_gpu_mode(self, resume: bool = False) -> None:
+        """Re-apply the profile's GPU power mode when hardware moved off it.
+
+        amdgpu re-initialises DPM state on resume, and a re-apply that
+        writes the level it already holds is a silent no-op, so the GPU can
+        come back clamped somewhere other than the selected mode. set_mode()
+        now breaks that early return, so re-applying is enough.
+        """
+        with self._profile_lock:
+            want = self.current_profile.gpuMode
+        if not want:
+            return
+        live = gpu_mod.get_mode()
+        # None means the hardware does not expose a readable mode (Intel,
+        # or the file vanished). Nothing to compare against.
+        if live is None:
+            return
+        # "range" and "fixed" both write the "manual" level, so a live
+        # reading of range is exactly what a fixed profile asked for.
+        if live == want or (want == "fixed" and live == "range"):
+            self._gpu_disagree_count = 0
+            self._gpu_give_up_logged = False
+            return
+        # Count drift detections, not write successes: a write that returns
+        # True proves nothing if the level is wrong on the next tick, and
+        # resetting on success means the stand-down can never trigger.
+        self._gpu_disagree_count += 1
+        if self._gpu_disagree_count > self.DRIFT_MAX_FAILED_ASSERTS:
+            if not self._gpu_give_up_logged:
+                self._gpu_give_up_logged = True
+                decky_plugin.logger.warning(
+                    f"GPU mode still {live!r} after {self._gpu_disagree_count} "
+                    f"re-asserts of {want!r}; leaving it alone. Something else "
+                    f"owns the DPM level. Selecting a new mode re-enables "
+                    f"enforcement."
+                )
+            return
+        decky_plugin.logger.info(
+            f"GPU mode drift: hardware is {live!r}, profile wants {want!r}"
+            f"{' (after resume)' if resume else ''}; re-applying"
+        )
+        self._apply_field("gpuMode", want)
+
+    def _verify_cpu_hints(self, resume: bool = False) -> None:
+        """Re-apply governor + EPP when something else moved them.
+
+        The pair is verified together because they are coupled: on
+        amd-pstate-epp the "performance" governor restricts the EPP hint
+        set, so comparing EPP alone would chase a value the governor makes
+        unreachable. Only the profile's own reconciled pair is compared -
+        _snap_profile_to_hardware() guarantees it is achievable.
+        """
+        with self._profile_lock:
+            want_gov = self.current_profile.governor
+            want_epp = self.current_profile.epp
+        live_gov = cpu_mod.get_governor()
+        if live_gov is None:
+            return
+        # A governor the profile never asked for and we cannot set is not
+        # drift we can fix; stay quiet rather than thrash.
+        available = cpu_mod.available_governors()
+        if available and want_gov and want_gov not in available:
+            return
+        live_epp = cpu_mod.get_epp()
+        gov_ok = not want_gov or live_gov == want_gov
+        epp_ok = not want_epp or live_epp == want_epp
+        if gov_ok and epp_ok:
+            self._cpu_disagree_count = 0
+            self._cpu_give_up_logged = False
+            return
+        self._cpu_disagree_count += 1
+        if self._cpu_disagree_count > self.DRIFT_MAX_FAILED_ASSERTS:
+            if not self._cpu_give_up_logged:
+                self._cpu_give_up_logged = True
+                decky_plugin.logger.warning(
+                    f"governor/EPP still {live_gov!r}/{live_epp!r} after "
+                    f"{self._cpu_disagree_count} re-asserts of "
+                    f"{want_gov!r}/{want_epp!r}; leaving it alone. Moving "
+                    f"either slider re-enables enforcement."
+                )
+            return
+        decky_plugin.logger.info(
+            f"CPU drift: hardware is {live_gov!r}/{live_epp!r}, profile wants "
+            f"{want_gov!r}/{want_epp!r}{' (after resume)' if resume else ''}; "
+            f"re-applying"
+        )
+        if not gov_ok:
+            self._apply_field("governor", want_gov)
+        if not epp_ok:
+            self._apply_field("epp", want_epp)
+
+    def _arm_drift_watchdog(self, key: str) -> None:
+        """Clear the stand-down counters for the subsystem a slider touched.
+
+        A deliberate change is fresh intent, so enforcement restarts even
+        when the value written matches the one the watchdog just gave up on.
+        """
+        if key == "gpuMode":
+            self._gpu_disagree_count = 0
+            self._gpu_give_up_logged = False
+        elif key in ("governor", "epp"):
+            self._cpu_disagree_count = 0
+            self._cpu_give_up_logged = False
 
     # ── profile switching ───────────────────────────────────────────
 
@@ -420,6 +539,8 @@ class Plugin:
         self._apply_profile_full(profile_to_apply)
         # A profile switch is deliberate intent, so re-arm drift enforcement.
         self._arm_tdp_watchdog()
+        self._arm_drift_watchdog("gpuMode")
+        self._arm_drift_watchdog("governor")
         return profile_to_apply
 
     def _snap_profile_to_hardware(self, profile: PowerProfile) -> bool:
@@ -430,19 +551,45 @@ class Plugin:
         fallback, so the stored value keeps misreporting what the CPU
         actually runs. Snap to a governor the driver exposes and report
         whether anything changed so the caller can persist it.
+
+        Also resolves the governor/EPP contradiction. Under amd-pstate-epp
+        the "performance" governor restricts the EPP hint set to
+        "performance" alone, so a profile pairing it with any other hint
+        cannot be honoured: set_epp() has to move the governor off
+        "performance" to unlock the hint, which silently undoes the
+        governor write that ran a moment earlier. Reconcile the pair at
+        load so the profile describes one achievable state instead of
+        fighting itself on every apply.
         """
+        changed = False
+
         available = cpu_mod.available_governors()
-        if not available or profile.governor in available:
-            return False
-        fallback = cpu_mod._best_epp_governor()
-        if not fallback:
-            return False
-        decky_plugin.logger.info(
-            f"profile governor {profile.governor!r} unavailable; "
-            f"snapping to {fallback!r}"
-        )
-        profile.governor = fallback
-        return True
+        if available and profile.governor not in available:
+            fallback = cpu_mod._best_epp_governor()
+            if fallback:
+                decky_plugin.logger.info(
+                    f"profile governor {profile.governor!r} unavailable; "
+                    f"snapping to {fallback!r}"
+                )
+                profile.governor = fallback
+                changed = True
+
+        if (
+            profile.governor == "performance"
+            and profile.epp
+            and profile.epp != "performance"
+        ):
+            reconciled = cpu_mod._best_epp_governor()
+            if reconciled and reconciled != "performance":
+                decky_plugin.logger.info(
+                    f"profile pairs governor=performance with epp="
+                    f"{profile.epp!r}, which the driver cannot honour; "
+                    f"setting governor={reconciled!r}"
+                )
+                profile.governor = reconciled
+                changed = True
+
+        return changed
 
     def _apply_profile_full(self, profile: PowerProfile) -> bool:
         """Apply every field of a profile to hardware. Used by switch_active_profile."""
@@ -638,6 +785,13 @@ class Plugin:
                 # rejected or coerced by the kernel).
                 "governor": cpu_mod.get_governor(),
                 "epp": cpu_mod.get_epp(),
+                # Live GPU power mode. The saved profile can disagree with
+                # the hardware after suspend (amdgpu re-inits DPM on wake)
+                # or after any rejected write, and a UI that reads only the
+                # profile shows a mode the GPU is not in - which is why
+                # moving the slider to Auto and back appeared to be the only
+                # way to force a change.
+                "gpu_mode": gpu_mod.get_mode(),
                 "platform_profile": platform_profile_mod.get_profile(),
                 "fan_profiles": fan_mod.available_profiles(),
                 # `current` is the firmware's live limit, shown when the
@@ -731,6 +885,33 @@ class Plugin:
                 )
                 continue
             setattr(profile_data, key, value)
+            # A deliberate slider move is fresh intent: clear any stand-down
+            # the watchdog reached against this subsystem.
+            self._arm_drift_watchdog(key)
+            # governor and EPP are coupled on amd-pstate-epp: the
+            # "performance" governor restricts the hint set to
+            # "performance", and set_epp() has to move the governor to
+            # unlock any other hint. Whichever the user touched, record
+            # the pair the hardware actually settled on so the profile
+            # cannot hold a combination the driver rejects. Without this
+            # the stored epp goes stale under a performance governor and
+            # the next load reconciles it away, which reads as the
+            # plugin changing a setting on its own.
+            if key in ("governor", "epp"):
+                live_gov = cpu_mod.get_governor()
+                if live_gov and profile_data.governor != live_gov:
+                    decky_plugin.logger.info(
+                        f"apply_settings: governor is now {live_gov!r} after "
+                        f"{key}={value!r}; updating the stored profile"
+                    )
+                    profile_data.governor = live_gov
+                if profile_data.governor == "performance" and profile_data.epp != "performance":
+                    decky_plugin.logger.info(
+                        f"apply_settings: governor=performance restricts EPP to "
+                        f"'performance'; storing epp=performance over "
+                        f"{profile_data.epp!r}"
+                    )
+                    profile_data.epp = "performance"
             if key == "tdp":
                 # The user just chose this watt value; enforce it even if the
                 # watchdog had stood down against the same number.

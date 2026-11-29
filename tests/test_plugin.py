@@ -27,6 +27,7 @@ from powerdeck import capabilities
 from powerdeck import plugin as plugin_module
 from powerdeck.hardware import (
     cpu as cpu_mod,
+    gpu as gpu_mod,
     platform_profile as platform_profile_mod,
     pstate as pstate_mod,
     tdp as tdp_mod,
@@ -447,7 +448,7 @@ class TdpDriftWatchdogTests(unittest.TestCase):
         with self._with_live(132):
             for _ in range(20):
                 p._verify_tdp_limit()
-        self.assertLessEqual(len(p._writes), plugin_module.Plugin.TDP_MAX_FAILED_ASSERTS)
+        self.assertLessEqual(len(p._writes), plugin_module.Plugin.DRIFT_MAX_FAILED_ASSERTS)
         self.assertGreater(len(p._writes), 0)
 
     def test_give_up_warning_is_logged_once(self):
@@ -847,6 +848,274 @@ class SkinTempFlagTests(unittest.TestCase):
         self.assertTrue(any("--apu-skin-temp" in " ".join(a) for a in calls))
         self.assertFalse("--apu-skin-temp" in " ".join(calls[-1]))
 
+class GpuModeReadbackTests(unittest.TestCase):
+    """The GPU section used to read only the saved profile, so a mode the
+    hardware was not in still displayed as applied."""
+
+    def test_get_mode_returns_none_without_dpm_file(self):
+        """Intel hardware has no power_dpm_force_performance_level. Reporting
+        "auto" there would let the UI claim a reading it never took."""
+        with mock.patch.object(gpu_mod, "_dpm_path", return_value=None):
+            self.assertIsNone(gpu_mod.get_mode())
+
+    def test_get_mode_maps_levels(self):
+        for level, mode in (("low", "battery"), ("auto", "auto"),
+                            ("high", "performance"), ("manual", "range")):
+            with mock.patch.object(gpu_mod, "_dpm_path", return_value="/x"), \
+                 mock.patch.object(gpu_mod, "read_sysfs", return_value=level):
+                self.assertEqual(gpu_mod.get_mode(), mode, f"{level} -> {mode}")
+
+    def test_get_mode_reads_bracketed_level(self):
+        raw = "auto [low] high manual"
+        with mock.patch.object(gpu_mod, "_dpm_path", return_value="/x"), \
+             mock.patch.object(gpu_mod, "read_sysfs", return_value=raw):
+            self.assertEqual(gpu_mod.get_level(), "low")
+
+    def test_set_mode_breaks_the_kernel_early_return(self):
+        """amdgpu returns success without touching the SMU when the written
+        level equals the stored one, so a same-value re-apply after resume is
+        a no-op. Dropping to auto first forces a real transition."""
+        writes = []
+        with mock.patch.object(gpu_mod, "_dpm_paths", return_value=["/x"]), \
+             mock.patch.object(gpu_mod, "get_level", return_value="low"), \
+             mock.patch.object(gpu_mod, "write_sysfs",
+                               side_effect=lambda p, v: writes.append(v) or True):
+            self.assertTrue(gpu_mod.set_mode("battery"))
+        self.assertEqual(writes, ["auto", "low"])
+
+    def test_set_mode_writes_once_when_level_differs(self):
+        writes = []
+        with mock.patch.object(gpu_mod, "_dpm_paths", return_value=["/x"]), \
+             mock.patch.object(gpu_mod, "get_level", return_value="auto"), \
+             mock.patch.object(gpu_mod, "write_sysfs",
+                               side_effect=lambda p, v: writes.append(v) or True):
+            self.assertTrue(gpu_mod.set_mode("battery"))
+        self.assertEqual(writes, ["low"])
+
+    def test_set_mode_to_auto_does_not_double_write(self):
+        writes = []
+        with mock.patch.object(gpu_mod, "_dpm_paths", return_value=["/x"]), \
+             mock.patch.object(gpu_mod, "get_level", return_value="auto"), \
+             mock.patch.object(gpu_mod, "write_sysfs",
+                               side_effect=lambda p, v: writes.append(v) or True):
+            self.assertTrue(gpu_mod.set_mode("auto"))
+        self.assertEqual(writes, ["auto"])
+
+    def test_set_mode_fans_out_to_every_card(self):
+        """A dGPU desktop has more than one card exposing the file; the
+        original writer touched all of them and must keep doing so."""
+        writes = []
+        levels = {"/card0": "auto", "/card1": "low"}
+        with mock.patch.object(gpu_mod, "_dpm_paths", return_value=["/card0", "/card1"]), \
+             mock.patch.object(gpu_mod, "get_level",
+                               side_effect=lambda path=None: levels.get(path)), \
+             mock.patch.object(gpu_mod, "write_sysfs",
+                               side_effect=lambda p, v: writes.append((p, v)) or True):
+            self.assertTrue(gpu_mod.set_mode("battery"))
+        # card0 needed only the direct write; card1 was already low and
+        # needed the auto transition first.
+        self.assertEqual(writes, [("/card0", "low"),
+                                  ("/card1", "auto"), ("/card1", "low")])
+
+
+class CpuCoreCountTests(unittest.TestCase):
+    """cpu0 has no online file and is always up, so both the reader and the
+    writer were off by one: asking for 4 cores produced 5."""
+
+    def test_set_online_cores_leaves_cpu0_out_of_the_count(self):
+        paths = [f"/sys/devices/system/cpu/cpu{i}/online" for i in range(1, 16)]
+        written = {}
+        with mock.patch.object(cpu_mod, "_hotpluggable_paths", return_value=paths), \
+             mock.patch.object(cpu_mod, "write_sysfs",
+                               side_effect=lambda p, v: written.__setitem__(p, v) or True):
+            cpu_mod.set_online_cores(4)
+        online = [p for p, v in written.items() if v == "1"]
+        self.assertEqual(online, ["/sys/devices/system/cpu/cpu1/online",
+                                  "/sys/devices/system/cpu/cpu2/online",
+                                  "/sys/devices/system/cpu/cpu3/online"])
+
+    def test_get_online_cores_counts_cpu0(self):
+        paths = [f"/sys/devices/system/cpu/cpu{i}/online" for i in range(1, 16)]
+        values = {p: ("1" if i < 3 else "0") for i, p in enumerate(paths)}
+        with mock.patch.object(cpu_mod, "_hotpluggable_paths", return_value=paths), \
+             mock.patch.object(cpu_mod, "read_sysfs",
+                               side_effect=lambda p, d="": values.get(p, d)):
+            self.assertEqual(cpu_mod.get_online_cores(), 4)
+
+    def test_round_trip_reports_what_was_requested(self):
+        """The old pair agreed with each other while both were wrong, which is
+        why the off-by-one never surfaced."""
+        state = {f"/sys/devices/system/cpu/cpu{i}/online": "0" for i in range(1, 16)}
+        paths = sorted(state)
+
+        def write(p, v):
+            state[p] = v
+            return True
+
+        with mock.patch.object(cpu_mod, "_hotpluggable_paths", return_value=paths), \
+             mock.patch.object(cpu_mod, "write_sysfs", side_effect=write), \
+             mock.patch.object(cpu_mod, "read_sysfs",
+                               side_effect=lambda p, d="": state.get(p, d)):
+            for want in (1, 4, 8, 16):
+                cpu_mod.set_online_cores(want)
+                self.assertEqual(cpu_mod.get_online_cores(), want)
+
+
+class GovernorEppReconciliationTests(unittest.TestCase):
+    """Under amd-pstate-epp the performance governor restricts the EPP hint
+    set to "performance". A profile pairing it with another hint cannot be
+    honoured: set_epp() moves the governor to unlock the hint and silently
+    undoes the governor write that ran moments earlier."""
+
+    def test_conflicting_pair_is_reconciled(self):
+        p = plugin_module.Plugin()
+        profile = PowerProfile(governor="performance", epp="power")
+        with mock.patch.object(cpu_mod, "available_governors",
+                               return_value=["performance", "powersave"]), \
+             mock.patch.object(cpu_mod, "_best_epp_governor", return_value="powersave"):
+            self.assertTrue(p._snap_profile_to_hardware(profile))
+        self.assertEqual(profile.governor, "powersave")
+        self.assertEqual(profile.epp, "power")
+
+    def test_matching_pair_is_left_alone(self):
+        p = plugin_module.Plugin()
+        profile = PowerProfile(governor="performance", epp="performance")
+        with mock.patch.object(cpu_mod, "available_governors",
+                               return_value=["performance", "powersave"]):
+            self.assertFalse(p._snap_profile_to_hardware(profile))
+        self.assertEqual(profile.governor, "performance")
+
+    def test_non_performance_governor_is_left_alone(self):
+        p = plugin_module.Plugin()
+        profile = PowerProfile(governor="powersave", epp="power")
+        with mock.patch.object(cpu_mod, "available_governors",
+                               return_value=["performance", "powersave"]):
+            self.assertFalse(p._snap_profile_to_hardware(profile))
+        self.assertEqual(profile.governor, "powersave")
+
+    def test_epp_unset_is_not_reconciled(self):
+        p = plugin_module.Plugin()
+        profile = PowerProfile(governor="performance", epp="")
+        with mock.patch.object(cpu_mod, "available_governors",
+                               return_value=["performance", "powersave"]):
+            self.assertFalse(p._snap_profile_to_hardware(profile))
+        self.assertEqual(profile.governor, "performance")
+
+
+class ApplySettingsCouplingTests(unittest.TestCase):
+    """Whichever of the pair the user moves, the stored profile must record
+    the state the hardware settled on, or the next load reconciles it away
+    and the plugin looks like it changed a setting by itself."""
+
+    def _plugin(self):
+        p = plugin_module.Plugin()
+        p.__dict__.pop("capabilities", None)
+        p.capabilities = _caps(active_method="native_tdp", native=True, plat_profile=True)
+        p.current_profile = PowerProfile(governor="powersave", epp="power")
+        p._writes = []
+        p._apply_field = lambda key, value: (p._writes.append((key, value)), True)[1]
+        return p
+
+    def _run(self, p, partial):
+        with mock.patch.object(plugin_module.ProfileStore, "save"), \
+             mock.patch.object(cpu_mod, "get_governor", return_value="performance"):
+            return asyncio.run(p.apply_settings(partial))
+
+    def test_governor_performance_updates_stored_epp(self):
+        p = self._plugin()
+        self.assertTrue(self._run(p, {"governor": "performance"}))
+        self.assertEqual(p.current_profile.governor, "performance")
+        self.assertEqual(p.current_profile.epp, "performance")
+
+    def test_powersave_governor_keeps_stored_epp(self):
+        p = self._plugin()
+        with mock.patch.object(plugin_module.ProfileStore, "save"), \
+             mock.patch.object(cpu_mod, "get_governor", return_value="powersave"):
+            self.assertTrue(asyncio.run(p.apply_settings({"governor": "powersave"})))
+        self.assertEqual(p.current_profile.governor, "powersave")
+        self.assertEqual(p.current_profile.epp, "power")
+
+
+class ResumeReapplyTests(unittest.TestCase):
+    """Resume is when the kernel and firmware re-own the hardware. The TDP
+    watchdog already covered watts; GPU mode and governor/EPP had no resume
+    coverage at all."""
+
+    def _plugin(self, **profile_kwargs):
+        p = plugin_module.Plugin()
+        p.__dict__.pop("capabilities", None)
+        p.capabilities = _caps(active_method="native_tdp", native=True, plat_profile=True)
+        p.current_profile = PowerProfile(**profile_kwargs)
+        p._writes = []
+        p._apply_field = lambda key, value: (p._writes.append((key, value)), True)[1]
+        return p
+
+    def test_gpu_mode_reapplied_after_drift(self):
+        p = self._plugin(gpuMode="battery")
+        with mock.patch.object(gpu_mod, "get_mode", return_value="auto"):
+            p._verify_gpu_mode(resume=True)
+        self.assertEqual(p._writes, [("gpuMode", "battery")])
+
+    def test_gpu_mode_untouched_when_matching(self):
+        p = self._plugin(gpuMode="battery")
+        with mock.patch.object(gpu_mod, "get_mode", return_value="battery"):
+            p._verify_gpu_mode(resume=True)
+        self.assertEqual(p._writes, [])
+
+    def test_gpu_mode_quiet_when_hardware_unreadable(self):
+        p = self._plugin(gpuMode="battery")
+        with mock.patch.object(gpu_mod, "get_mode", return_value=None):
+            p._verify_gpu_mode(resume=True)
+        self.assertEqual(p._writes, [])
+
+    def test_gpu_mode_gives_up_instead_of_looping(self):
+        p = self._plugin(gpuMode="battery")
+        with mock.patch.object(gpu_mod, "get_mode", return_value="auto"):
+            for _ in range(20):
+                p._verify_gpu_mode(resume=True)
+        self.assertLessEqual(
+            len(p._writes), plugin_module.Plugin.DRIFT_MAX_FAILED_ASSERTS)
+
+    def test_fixed_profile_reading_range_is_not_drift(self):
+        """range and fixed both write "manual", so "manual" reads back as
+        range. Treating that as drift would re-apply forever."""
+        p = self._plugin(gpuMode="fixed")
+        with mock.patch.object(gpu_mod, "get_mode", return_value="range"):
+            p._verify_gpu_mode(resume=True)
+        self.assertEqual(p._writes, [])
+
+    def test_cpu_pair_reapplied_after_drift(self):
+        p = self._plugin(governor="powersave", epp="power")
+        with mock.patch.object(cpu_mod, "get_governor", return_value="performance"), \
+             mock.patch.object(cpu_mod, "get_epp", return_value="performance"), \
+             mock.patch.object(cpu_mod, "available_governors",
+                               return_value=["performance", "powersave"]):
+            p._verify_cpu_hints(resume=True)
+        self.assertIn(("governor", "powersave"), p._writes)
+        self.assertIn(("epp", "power"), p._writes)
+
+    def test_cpu_pair_untouched_when_matching(self):
+        p = self._plugin(governor="powersave", epp="power")
+        with mock.patch.object(cpu_mod, "get_governor", return_value="powersave"), \
+             mock.patch.object(cpu_mod, "get_epp", return_value="power"), \
+             mock.patch.object(cpu_mod, "available_governors",
+                               return_value=["performance", "powersave"]):
+            p._verify_cpu_hints(resume=True)
+        self.assertEqual(p._writes, [])
+
+    def test_cpu_quiet_when_governor_not_settable(self):
+        """A governor the profile cannot write is not drift PowerDeck can fix."""
+        p = self._plugin(governor="schedutil", epp="power")
+        with mock.patch.object(cpu_mod, "get_governor", return_value="performance"), \
+             mock.patch.object(cpu_mod, "get_epp", return_value="performance"), \
+             mock.patch.object(cpu_mod, "available_governors",
+                               return_value=["performance", "powersave"]):
+            p._verify_cpu_hints(resume=True)
+        self.assertEqual(p._writes, [])
+
+
+if __name__ == "__main__":
+    unittest.main()
 
 if __name__ == "__main__":
     unittest.main()
