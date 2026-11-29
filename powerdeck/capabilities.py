@@ -27,7 +27,6 @@ from ._env import clean_env
 # Files that indicate this device supports the relevant control.
 SMT_CONTROL = "/sys/devices/system/cpu/smt/control"
 CPU_BOOST_PATH = "/sys/devices/system/cpu/cpufreq/boost"
-WIFI_POWERSAVE_PATH = "/sys/module/iwlmvm/parameters/power_save"
 PCIE_ASPM_POLICY = "/sys/module/pcie_aspm/parameters/policy"
 USB_AUTOSUSPEND_GLOB = "/sys/bus/usb/devices/*/power/control"
 ACPI_PLATFORM_PROFILE = "/sys/firmware/acpi/platform_profile"
@@ -137,13 +136,6 @@ def _read(path: str, default: str = "") -> str:
         with open(path, "r") as f:
             return f.read().strip()
     except OSError:
-        return default
-
-
-def _read_int(path: str, default: int = 0) -> int:
-    try:
-        return int(_read(path, str(default)))
-    except ValueError:
         return default
 
 
@@ -309,18 +301,15 @@ def _available_governors() -> List[str]:
 
 
 def _available_fan_profiles() -> List[str]:
-    paths = [
-        "/sys/class/hwmon/hwmon*/name",
-    ]
-    out: set = set()
-    for path in sorted(glob.glob("/sys/class/hwmon/hwmon*/name")):
-        if _read(path) in ("asus_custom_fan_curve", "steamfork_fan", "oxp_ec"):
-            out.add("auto")
-            out.add("quiet")
-            out.add("moderate")
-            out.add("aggressive")
-            break
-    return sorted(out) or ["auto", "quiet", "moderate", "aggressive"]
+    """Alias for hardware.fan.available_profiles().
+
+    The fan backend is the single place that decides which profiles a device
+    reaches. This used to hardcode all four for any box with a recognised fan
+    hwmon, which is wrong on ASUS WMI and on the EmdAcpi EC, both two-state.
+    """
+    from .hardware.fan import available_profiles
+
+    return available_profiles()
 
 
 def _detect_amd() -> bool:
@@ -344,33 +333,17 @@ def _gpu_vendor() -> str:
 
 
 def _gpu_freq_range() -> Tuple[int, int]:
-    vendor = _gpu_vendor()
-    if vendor == "amd":
-        path_glob = "/sys/class/drm/card*/device/pp_dpm_sclk"
-        freqs: List[int] = []
-        for path in sorted(glob.glob(path_glob)):
-            try:
-                with open(path, "r") as f:
-                    for line in f:
-                        m = re.match(r"^(\d+):\s*(\d+)Mhz", line)
-                        if m:
-                            freqs.append(int(m.group(2)))
-            except OSError:
-                pass
-        if freqs:
-            return min(freqs), max(freqs)
+    """Bounds for the GPU frequency sliders.
 
-    if vendor == "intel":
-        try:
-            mins = sorted(glob.glob("/sys/class/drm/card*/gt_min_freq_mhz"))
-            maxs = sorted(glob.glob("/sys/class/drm/card*/gt_max_freq_mhz"))
-            min_v = min((_read_int(p) for p in mins), default=400)
-            max_v = max((_read_int(p) for p in maxs), default=1600)
-            return min_v, max_v
-        except Exception:
-            pass
+    Delegates to gpu.get_freq_range(), which reads the OD range instead of the
+    enabled DPM levels. These sliders set a clamp, so deriving their bounds
+    from the clamp meant a narrowed profile shrank the slider permanently: on
+    flip and ally the bounds read 800-1100 MHz while the hardware supports
+    800-2700 MHz, and a reboot was the only way back.
+    """
+    from .hardware.gpu import get_freq_range
 
-    return 400, 1600
+    return get_freq_range()
 
 
 # SMU power table, cached for the process lifetime. Reading it spawns
@@ -538,13 +511,14 @@ def _supports_pcie_aspm() -> bool:
 
 
 def _supports_wifi_powersave() -> bool:
-    if _exists(WIFI_POWERSAVE_PATH):
-        return True
-    for path in glob.glob("/sys/module/iwlmvm/parameters/power_save"):
-        return True
-    for path in glob.glob("/sys/module/iwlwifi/parameters/power_save"):
-        return True
-    return False
+    # Per-interface power save through iw is the interface that works. The
+    # iwlwifi/iwlmvm module parameters are 0444: present on every Intel box,
+    # unwritable even as root, so testing for them advertised a control whose
+    # every write failed. Probing also covers non-Intel chipsets such as the
+    # ROG Ally's mt7921, which exposes no sysfs knob at all.
+    from .hardware.usb_pcie import wifi_available
+
+    return wifi_available()
 
 
 def _supports_usb_power_mgmt() -> bool:

@@ -2,7 +2,9 @@
 
 Known backends:
   - SteamFork custom-fan driver (steamfork_fan) — hwmon pwm1_enable
-  - ASUS custom-fan curve (asus_custom_fan_curve) — hwmon pwm1_enable
+  - ASUS WMI (asus) — hwmon pwm1_enable, two states: 0 full speed, 2 auto
+  - ASUS custom-fan curve (asus_custom_fan_curve) — hwmon pwm1_enable,
+    1 enables the curve, 2 hands the fan back to the firmware
   - JELOS / AYANEO oxp-platform fan (oxp_ec) — hwmon pwm1_enable,
     managed by the jelos-fancontrol daemon which reads
     cooling.profile via jelos-get-setting / jelos-set-setting.
@@ -53,6 +55,28 @@ EMDOOR_HWMON = "emdoor_fan"
 EMDOOR_MODE_AUTO = 1
 EMDOOR_MODE_MAX = 2
 
+# ASUS WMI registers two hwmons on ROG handhelds and they take different
+# values for the same attribute name.
+#
+# `asus` (pwm1_enable_store in drivers/platform/x86/asus-wmi.c) accepts the
+# standard hwmon codes for its SPEC83 fan type: 0 = full speed, 2 = automatic.
+# Anything else returns -EINVAL. Toggling it also clears the custom curve, so
+# one write settles both attributes.
+#
+# `asus_custom_fan_curve` (fan_curve_enable_store) is not the same interface:
+# 1 enables the stored curve, 2 hands the fan to the firmware, 3 resets the
+# curve to factory and hands it over. It rejects 0. PowerDeck keeps no curve
+# of its own, so only the "firmware" end of that range is reachable.
+#
+# Neither backend can bias a curve, so quiet and moderate have no distinct
+# hardware state and only auto and aggressive reach separate settings.
+ASUS_HWMON = "asus"
+ASUS_CURVE_HWMON = "asus_custom_fan_curve"
+ASUS_PWM_FULLSPEED = "0"
+ASUS_PWM_AUTO = "2"
+ASUS_CURVE_FIRMWARE = "2"
+ASUS_PROFILES = ["auto", "aggressive"]
+
 
 def _emdoor_base() -> Optional[str]:
     for p in sorted(glob.glob("/sys/class/hwmon/hwmon*/name")):
@@ -63,6 +87,13 @@ def _emdoor_base() -> Optional[str]:
 
 def available_profiles() -> List[str]:
     """Return the profiles the detected backend can actually act on."""
+    # Checked before the generic branch: an ASUS box matches FAN_HWMONS
+    # through asus_custom_fan_curve but reaches far fewer states than the
+    # four-profile list implies.
+    if _curve_hwmon(ASUS_HWMON):
+        return ASUS_PROFILES
+    if _curve_hwmon(ASUS_CURVE_HWMON):
+        return ["auto"]
     if any(read_sysfs(p) in FAN_HWMONS for p in glob.glob("/sys/class/hwmon/hwmon*/name")):
         return PROFILES
     if _emdoor_base():
@@ -224,12 +255,30 @@ def set_profile(profile: str) -> bool:
             return write_sysfs(enable_path, "2")
         return write_sysfs(enable_path, "1")
 
-    asus = _curve_hwmon("asus_custom_fan_curve")
+    # ASUS WMI. The plain `asus` hwmon is the interface that reaches two
+    # distinct states: 0 runs the fan at full speed, 2 returns it to the
+    # firmware. Writing it also clears any custom curve, so the curve
+    # attribute needs no second write.
+    #
+    # The curve attribute is a different contract and the previous code had it
+    # backwards: it sent 1 for auto, which *enables* the stored curve, and 0
+    # for everything else, which the driver rejects with EINVAL. Only "auto"
+    # ever appeared to work, and it worked by doing the opposite thing.
+    asus = _curve_hwmon(ASUS_HWMON)
     if asus:
-        enable_path = os.path.join(asus, "pwm1_enable")
-        if profile == "auto":
-            return write_sysfs(enable_path, "1")
-        return write_sysfs(enable_path, "0")
+        value = ASUS_PWM_FULLSPEED if profile == "aggressive" else ASUS_PWM_AUTO
+        return write_sysfs(os.path.join(asus, "pwm1_enable"), value)
+
+    # ASUS hardware exposing only the curve attribute can hand the fan to the
+    # firmware but has no way to reach full speed, so anything beyond auto is
+    # refused rather than quietly landing somewhere else.
+    asus_curve = _curve_hwmon(ASUS_CURVE_HWMON)
+    if asus_curve:
+        if profile != "auto":
+            return False
+        return write_sysfs(
+            os.path.join(asus_curve, "pwm1_enable"), ASUS_CURVE_FIRMWARE
+        )
 
     # emdoor_fan (Nimo Axis / Emdoor EmdAcpi): the EC only implements
     # AUTO and MAX. quiet and moderate have no distinct hardware state, so
@@ -248,7 +297,16 @@ def get_profile() -> str:
     if _has_jelos_fan():
         return _get_jelos_profile()
 
-    for name, no_override_value in (("steamfork_fan", "2"), ("asus_custom_fan_curve", "1")):
+    # ASUS: the plain hwmon caches the mode the driver was last given, so it
+    # can be read back. 0 is full speed; the driver reports 2 for firmware
+    # control.
+    asus = _curve_hwmon(ASUS_HWMON)
+    if asus:
+        if read_sysfs(os.path.join(asus, "pwm1_enable")) == ASUS_PWM_FULLSPEED:
+            return "aggressive"
+        return "auto"
+
+    for name, no_override_value in (("steamfork_fan", "2"),):
         base = _curve_hwmon(name)
         if not base:
             continue
@@ -282,5 +340,9 @@ def is_available() -> bool:
         read_sysfs(p) in FAN_HWMONS
         for p in glob.glob("/sys/class/hwmon/hwmon*/name")
     ):
+        return True
+    # Hardware exposing only the plain asus hwmon still has a writable
+    # two-state fan control, so it must not be reported as having none.
+    if _curve_hwmon(ASUS_HWMON):
         return True
     return bool(_emdoor_base())

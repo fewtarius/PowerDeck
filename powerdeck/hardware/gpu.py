@@ -168,8 +168,16 @@ def _intel_range() -> Tuple[int, int]:
 
 
 def get_freq_range() -> Tuple[int, int]:
-    """Read the GPU's current frequency range."""
+    """Read the GPU's configurable frequency range.
+
+    The OD range is authoritative: pp_dpm_sclk lists the levels currently
+    enabled, so after a range has been narrowed it reports the narrow
+    window and the slider can never be widened again without a reboot.
+    """
     if _cards(DPM_FILE):
+        od_paths = _cards(OD_CLK_VOLTAGE)
+        if od_paths:
+            return _amd_read_od_range(od_paths[0])
         return _amd_dpm_range()
     return _intel_range()
 

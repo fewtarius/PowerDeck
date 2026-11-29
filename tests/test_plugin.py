@@ -27,10 +27,12 @@ from powerdeck import capabilities
 from powerdeck import plugin as plugin_module
 from powerdeck.hardware import (
     cpu as cpu_mod,
+    fan as fan_mod,
     gpu as gpu_mod,
     platform_profile as platform_profile_mod,
     pstate as pstate_mod,
     tdp as tdp_mod,
+    usb_pcie as usb_pcie_mod,
 )
 from powerdeck.state import PowerProfile, default_profile
 
@@ -1114,8 +1116,187 @@ class ResumeReapplyTests(unittest.TestCase):
         self.assertEqual(p._writes, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
+class AsusFanContractTests(unittest.TestCase):
+    """asus-wmi.c exposes two hwmons whose pwm1_enable take different values.
+
+    PowerDeck was writing the custom-curve attribute with the plain-hwmon
+    convention: 1 for auto, which *enables* the stored curve, and 0 for every
+    other profile, which fan_curve_enable_store() rejects with EINVAL. So
+    "auto" appeared to work by doing the opposite of what it claimed, and
+    quiet/moderate/aggressive never reached hardware at all.
+    """
+
+    def _only(self, present):
+        """Patch _curve_hwmon so only the named hwmon exists."""
+        def side_effect(name):
+            return f"/sys/class/hwmon/hwmon0" if name == present else None
+        return mock.patch.object(fan_mod, "_curve_hwmon", side_effect=side_effect)
+
+    def test_aggressive_writes_fullspeed_to_the_plain_hwmon(self):
+        """pwm1_enable_store() maps 0 to full speed for the SPEC83 fan type."""
+        writes = []
+        with self._only("asus"), \
+             mock.patch.object(fan_mod, "write_sysfs",
+                               side_effect=lambda p, v: writes.append(v) or True):
+            self.assertTrue(fan_mod.set_profile("aggressive"))
+        self.assertEqual(writes, ["0"])
+
+    def test_auto_hands_the_fan_to_the_firmware(self):
+        """2 is automatic mode; anything else is rejected by the driver."""
+        for profile in ("auto", "quiet", "moderate"):
+            writes = []
+            with self._only("asus"), \
+                 mock.patch.object(fan_mod, "write_sysfs",
+                                   side_effect=lambda p, v: writes.append(v) or True):
+                self.assertTrue(fan_mod.set_profile(profile), profile)
+            self.assertEqual(writes, ["2"], profile)
+
+    def test_curve_only_backend_refuses_profiles_it_cannot_reach(self):
+        """Without the plain hwmon there is no path to full speed, so a
+        profile needing it must fail rather than land on auto."""
+        writes = []
+        with self._only("asus_custom_fan_curve"), \
+             mock.patch.object(fan_mod, "write_sysfs",
+                               side_effect=lambda p, v: writes.append(v) or True):
+            self.assertTrue(fan_mod.set_profile("auto"))
+            self.assertFalse(fan_mod.set_profile("aggressive"))
+        self.assertEqual(writes, ["2"])
+
+    def test_get_profile_reads_fullspeed_as_aggressive(self):
+        with self._only("asus"), \
+             mock.patch.object(fan_mod, "read_sysfs", return_value="0"):
+            self.assertEqual(fan_mod.get_profile(), "aggressive")
+
+    def test_get_profile_reads_auto_mode_as_auto(self):
+        with self._only("asus"), \
+             mock.patch.object(fan_mod, "read_sysfs", return_value="2"):
+            self.assertEqual(fan_mod.get_profile(), "auto")
+
+    def test_available_profiles_offers_only_reachable_states(self):
+        """The four-notch slider made quiet and moderate look selectable when
+        no write distinguishes them from auto."""
+        with self._only("asus"):
+            self.assertEqual(fan_mod.available_profiles(), ["auto", "aggressive"])
+
+
+class WifiPowerSaveAvailabilityTests(unittest.TestCase):
+    """The iwlwifi module parameter is 0444: present, unwritable even as root.
+
+    Availability was tested by existence, so the UI offered a control whose
+    every write failed. Per-interface power save through iw is the interface
+    that works, and it also covers non-Intel chipsets.
+    """
+
+    def setUp(self):
+        usb_pcie_mod._wifi_cached = None
+
+    def tearDown(self):
+        usb_pcie_mod._wifi_cached = None
+
+    def test_read_only_module_param_does_not_imply_availability(self):
+        with mock.patch.object(usb_pcie_mod, "_wifi_interfaces", return_value=[]):
+            self.assertFalse(usb_pcie_mod._probe_wifi_available())
+
+    def test_available_when_iw_reports_a_state(self):
+        result = mock.Mock(returncode=0, stdout="Power save: on\n")
+        with mock.patch.object(usb_pcie_mod, "_wifi_interfaces", return_value=["wlan0"]), \
+             mock.patch.object(usb_pcie_mod, "_iw", return_value=result):
+            self.assertTrue(usb_pcie_mod._probe_wifi_available())
+
+    def test_unavailable_when_iw_fails(self):
+        result = mock.Mock(returncode=1, stdout="")
+        with mock.patch.object(usb_pcie_mod, "_wifi_interfaces", return_value=["wlan0"]), \
+             mock.patch.object(usb_pcie_mod, "_iw", return_value=result):
+            self.assertFalse(usb_pcie_mod._probe_wifi_available())
+
+    def test_negative_result_is_not_cached(self):
+        """The plugin starts before the wireless interface necessarily
+        exists; latching False would hide the control for the session."""
+        with mock.patch.object(usb_pcie_mod, "_probe_wifi_available",
+                               return_value=False) as probe:
+            self.assertFalse(usb_pcie_mod.wifi_available())
+            self.assertFalse(usb_pcie_mod.wifi_available())
+            self.assertEqual(probe.call_count, 2)
+
+    def test_positive_result_is_cached(self):
+        with mock.patch.object(usb_pcie_mod, "_probe_wifi_available",
+                               return_value=True) as probe:
+            self.assertTrue(usb_pcie_mod.wifi_available())
+            self.assertTrue(usb_pcie_mod.wifi_available())
+            self.assertEqual(probe.call_count, 1)
+
+    def test_set_targets_every_interface_through_iw(self):
+        calls = []
+        result = mock.Mock(returncode=0, stdout="")
+        def fake_iw(args, timeout=5.0):
+            calls.append(args)
+            return result
+        with mock.patch.object(usb_pcie_mod, "_wifi_interfaces",
+                               return_value=["wlan0", "wlan1"]), \
+             mock.patch.object(usb_pcie_mod, "_iw", side_effect=fake_iw):
+            self.assertTrue(usb_pcie_mod.set_wifi_power_save(True))
+        self.assertEqual(calls, [
+            ["dev", "wlan0", "set", "power_save", "on"],
+            ["dev", "wlan1", "set", "power_save", "on"],
+        ])
+
+    def test_get_reports_enabled_when_any_interface_is_on(self):
+        states = {"wlan0": False, "wlan1": True}
+        with mock.patch.object(usb_pcie_mod, "_wifi_interfaces",
+                               return_value=["wlan0", "wlan1"]), \
+             mock.patch.object(usb_pcie_mod, "_iw_power_save",
+                               side_effect=lambda i: states[i]):
+            self.assertTrue(usb_pcie_mod.get_wifi_power_save())
+
+    def test_get_returns_none_when_no_interface_answers(self):
+        with mock.patch.object(usb_pcie_mod, "_wifi_interfaces",
+                               return_value=["wlan0"]), \
+             mock.patch.object(usb_pcie_mod, "_iw_power_save", return_value=None):
+            self.assertIsNone(usb_pcie_mod.get_wifi_power_save())
+
+
+class GpuFreqRangeSourceTests(unittest.TestCase):
+    """pp_dpm_sclk lists the levels currently enabled, not the range the
+    hardware supports.
+
+    Deriving the slider bounds from it meant that once a profile narrowed the
+    GPU window, capabilities reported the narrow window and the slider could
+    never be widened again without a reboot.
+    """
+
+    def test_od_range_is_preferred_over_the_live_dpm_clamp(self):
+        with mock.patch.object(gpu_mod, "_cards",
+                               side_effect=lambda p: ["/dpm"] if p == gpu_mod.DPM_FILE else ["/od"]), \
+             mock.patch.object(gpu_mod, "_amd_read_od_range",
+                               return_value=(800, 2700)) as od, \
+             mock.patch.object(gpu_mod, "_amd_dpm_range",
+                               return_value=(800, 1100)):
+            self.assertEqual(gpu_mod.get_freq_range(), (800, 2700))
+        od.assert_called_once_with("/od")
+
+    def test_dpm_range_used_when_no_od_file(self):
+        with mock.patch.object(gpu_mod, "_cards",
+                               side_effect=lambda p: ["/dpm"] if p == gpu_mod.DPM_FILE else []), \
+             mock.patch.object(gpu_mod, "_amd_dpm_range", return_value=(400, 1600)):
+            self.assertEqual(gpu_mod.get_freq_range(), (400, 1600))
+
+    def test_capabilities_delegate_to_the_gpu_backend(self):
+        """capabilities._gpu_freq_range() feeds caps.min/max_gpu_freq, which is
+        what GpuSection uses for its slider bounds. It carried its own copy of
+        the pp_dpm_sclk parsing, so fixing only gpu.get_freq_range(), which
+        nothing calls, would have left the user-visible bug untouched."""
+        with mock.patch.object(gpu_mod, "get_freq_range", return_value=(800, 2700)):
+            self.assertEqual(capabilities._gpu_freq_range(), (800, 2700))
+
+    def test_fan_profiles_delegate_to_the_fan_backend(self):
+        """The capabilities copy hardcoded all four profiles for any recognised
+        fan hwmon, contradicting the two-state reality of ASUS WMI and the
+        EmdAcpi EC."""
+        with mock.patch.object(fan_mod, "available_profiles",
+                               return_value=["auto", "aggressive"]):
+            self.assertEqual(capabilities._available_fan_profiles(),
+                             ["auto", "aggressive"])
+
 
 if __name__ == "__main__":
     unittest.main()
